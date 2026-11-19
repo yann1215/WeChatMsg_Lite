@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from wxManager import Me
+from wxManager.key_protection import protect_key, unprotect_key
 from wxManager.decrypt import decrypt_v4, get_info_v4
 from wxManager.decrypt.decrypt_dat import get_decode_code_v4
 
@@ -418,23 +419,50 @@ def _load_cache(output_root: Path) -> dict[str, Any]:
     if not cache_path.exists():
         return {}
 
-    try:
-        with open(cache_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    with open(cache_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    cache = _decode_cache(data)
+    if "key" in data:
+        _save_cache(output_root, cache)
+    return cache
+
+
+def _decode_cache(data: Any) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise ValueError("key 缓存格式无效，已保留原文件。")
+    cache = dict(data)
+    if any(field in cache for field in ("format_version", "protection", "key_encrypted")):
+        if cache.get("format_version") != 2 or cache.get("protection") != "dpapi" or "key" in cache:
+            raise ValueError("不支持的 key 缓存格式，已保留原文件。")
+        encrypted = cache.pop("key_encrypted", None)
+        cache.pop("format_version")
+        cache.pop("protection")
+        if encrypted is not None:
+            cache["key"] = unprotect_key(encrypted)
+    if "key" in cache and (not isinstance(cache["key"], str) or not _is_valid_key(cache["key"])):
+        raise ValueError("key 缓存内容无效，已保留原文件。")
+    return cache
 
 
 def _save_cache(output_root: Path, cache: dict[str, Any]) -> None:
+    stored = dict(cache)
+    key = stored.pop("key", None)
+    if key is not None:
+        if not isinstance(key, str) or not _is_valid_key(key):
+            raise ValueError("不能保存无效的 key。")
+        stored["key_encrypted"] = protect_key(key)
+    stored.update(format_version=2, protection="dpapi")
     cache_path = _get_cache_path(output_root)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=".decrypt_cache-", suffix=".json", dir=cache_path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(cache, f, ensure_ascii=False, indent=2)
+            json.dump(stored, f, ensure_ascii=False, indent=2)
             f.flush()
             os.fsync(f.fileno())
+        with open(temporary, "r", encoding="utf-8") as f:
+            if _decode_cache(json.load(f)) != cache:
+                raise ValueError("加密缓存校验失败，已保留原文件。")
         os.replace(temporary, cache_path)
     finally:
         if os.path.exists(temporary):
